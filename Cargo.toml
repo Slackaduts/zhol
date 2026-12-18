@@ -6,22 +6,41 @@ edition = "2024"
 [features]
 async = ["smol"]
 default = ["async"]
+# Build the native Python extension (zhol.Process) for a pymem-compatible shim.
+python = ["pyo3"]
 
 [dependencies]
-anyhow = "1.0.99"
+thiserror = "2"
 bytemuck = { version = "1.23.2", features = ["derive"] }
 dynasmrt = "3.2.1"
+pyo3 = { version = "0.22", features = ["extension-module", "abi3-py38"], optional = true }
 parking_lot = "0.12.4"
 smol = { version = "2.0.2", optional = true }
+
+# Windows memory manipulation is done through the Win32 API.
+[target.'cfg(windows)'.dependencies]
 windows = { version = "0.58.0", features = ["Win32", "Win32_System", "Win32_System_Diagnostics_ToolHelp", "Win32_System_ProcessStatus", "Win32_System_Threading", "Win32_System_Memory", "Win32_System_Diagnostics", "Win32_System_Diagnostics_Debug"] }
 windows-result = "0.3.4"
 
+# On Linux the target is reached through /proc/<pid>/mem and /proc/<pid>/maps;
+# libc is also used on macOS (proc_regionfilename for module discovery).
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
+
+# On macOS the target is reached through the Mach VM APIs (task_for_pid,
+# mach_vm_read_overwrite/write/region). Reaches a Wine-hosted Windows game the
+# same way: the Wine process's address space is the game's.
+[target.'cfg(target_os = "macos")'.dependencies]
+mach2 = "0.4"
+
+# Linux-only: synthetic X11 pointer input for mouseless clicking of the XWayland
+# game window. Pure-Rust X11 protocol client — no libX11 linkage required. The
+# `shape` feature enables the X SHAPE extension used for input-passthrough
+# isolation (real pointer can't disturb the game while the bot drives it).
+[target.'cfg(target_os = "linux")'.dependencies]
+x11rb = { version = "0.13", features = ["shape"] }
+
 [lib]
 name = "zhol"
+crate-type = ["cdylib", "rlib"]
 path = "src/lib.rs"
-# license = "MIT"
-# keywords = ["memory", "exploit", "winapi", "process"]
-# description = "A Rust library for Windows process manipulation, memory operations, and function hooking."
-# homepage = "https://www.github.com/Slackaduts/zhol"
-# repository = "https://www.github.com/Slackaduts/zhol"
-# publish = true

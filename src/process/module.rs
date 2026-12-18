@@ -1,181 +1,100 @@
-use anyhow::{anyhow, Result};
+//! Module discovery, delegated to the platform backend.
+//!
+//! Returns the neutral [`Module`] (name / base / size) rather than any
+//! OS-specific module handle, so callers are identical on every platform.
+
 use std::time::Duration;
 
-use windows::Win32::Foundation::HMODULE;
-use windows::Win32::System::ProcessStatus::{
-    EnumProcessModules, GetModuleFileNameExA, GetModuleInformation, MODULEINFO,
-};
-
+use crate::memory::read::read_bytes;
+use crate::platform::{self, Module};
 use crate::process::SafeHandle;
-use crate::with_handle;
+use crate::{MemOpError, MemOpResult};
 
-
-/// Retrieves the name and associated information for all modules in a given process.
-/// 
-/// # Arguments
-/// * `handle` - A safe handle to the target process
-/// * `timeout` - Optional timeout duration for the operation
-/// 
-/// # Returns
-/// Returns a vector of tuples containing (module name, module handle, module information)
-/// 
-/// # Example
-/// ```rust,norun
-/// use std::time::Duration;
-/// 
-/// let process_handle = get_process_handle(process_id)?;
-/// let timeout = Some(Duration::from_secs(1));
-/// let modules = get_named_modules(&process_handle, timeout)?;
-/// 
-/// for (name, handle, info) in modules {
-///     println!("Module: {}, Base: {:?}, Size: {}", name, info.lpBaseOfDll, info.SizeOfImage);
-/// }
-/// ```
+/// All file-backed modules loaded in the target process.
 pub fn get_named_modules(
     handle: &SafeHandle,
     timeout: Option<Duration>,
-) -> Result<Vec<(String, HMODULE, MODULEINFO)>> {
-    let mut modules = Vec::with_capacity(1024);
-    let mut bytes_needed = 0;
-
-    with_handle!(handle, timeout, |guard| -> (), {
-        unsafe {
-            EnumProcessModules(
-                *guard,
-                modules.as_mut_ptr(),
-                (modules.capacity() * std::mem::size_of::<HMODULE>()) as u32,
-                &mut bytes_needed,
-            )?;
-
-            modules.set_len(bytes_needed as usize / std::mem::size_of::<HMODULE>());
-        }
-
-        Ok(())
-    })?;
-
-    let mut module_names: Vec<(String, HMODULE, MODULEINFO)> = Vec::with_capacity(modules.len());
-
-    for &module in &modules {
-        let mut name_raw = [0u8; 260];
-
-        let length: u32 = with_handle!(handle, timeout, |guard| -> u32, {
-            unsafe {
-                Ok(GetModuleFileNameExA(*guard, module, &mut name_raw))
-            }
-        })?;
-
-        let info: MODULEINFO = get_module_info(handle, module, timeout)?;
-
-        if length > 0 {
-            if let Ok(name) = String::from_utf8(
-                name_raw[..name_raw
-                    .iter()
-                    .position(|&c| c == 0)
-                    .unwrap_or(length as usize)]
-                    .to_vec(),
-            ) {
-                module_names.push((name, module, info))
-            }
-        }
-    }
-
-    Ok(module_names)
+) -> MemOpResult<Vec<Module>> {
+    platform::enum_modules(handle, timeout)
 }
 
-/// Retrieves module location information from a given module.
-/// 
-/// # Arguments
-/// * `handle` - A safe handle to the target process
-/// * `module` - Handle to the module to get information about
-/// * `timeout` - Optional timeout duration for the operation
-/// 
-/// # Returns
-/// Returns a MODULEINFO structure containing the base address and size of the module
-/// 
-/// # Example
-/// ```rust,norun
-/// use std::time::Duration;
-/// 
-/// let process_handle = get_process_handle(process_id)?;
-/// let module_handle = module_by_name(&process_handle, "kernel32.dll", true, None)?;
-/// if let Some(module) = module_handle {
-///     let info = get_module_info(&process_handle, module, None)?;
-///     println!("Module base: {:?}, size: {}", info.lpBaseOfDll, info.SizeOfImage);
-/// }
-/// ```
-pub fn get_module_info(
-    handle: &SafeHandle,
-    module: HMODULE,
-    timeout: Option<Duration>,
-) -> Result<MODULEINFO> {
-    let mut info = MODULEINFO::default();
-
-    with_handle!(handle, timeout, |guard| -> (), {
-        unsafe {
-            GetModuleInformation(
-                *guard,
-                module,
-                &mut info,
-                std::mem::size_of::<MODULEINFO>() as u32,
-            )?;
-
-            Ok(())
-        }
-    })?;
-
-    Ok(info)
-}
-
-/// Retrieves a module from a given process by searching for its name.
-/// 
-/// # Arguments
-/// * `handle` - A safe handle to the target process
-/// * `name` - The name of the module to find
-/// * `stem` - If true, matches only the filename part of the module path
-/// * `timeout` - Optional timeout duration for the operation
-/// 
-/// # Returns
-/// Returns Some(HMODULE) if the module is found, None otherwise
-/// 
-/// # Example
-/// ```rust,norun
-/// use std::time::Duration;
-/// 
-/// let process_handle = get_process_handle(process_id)?;
-/// // Search for kernel32.dll by filename only
-/// let kernel32 = module_by_name(&process_handle, "kernel32.dll", true, None)?;
-/// if let Some(module) = kernel32 {
-///     println!("Found kernel32.dll module: {:?}", module);
-/// }
-/// ```
+/// Find a module by name. When `stem` is true (the usual case), the match is on
+/// the file-name alone; backends already report the file-name, so a non-stem
+/// match simply compares the same value.
 pub fn module_by_name(
     handle: &SafeHandle,
     name: &str,
-    stem: bool,
+    _stem: bool,
     timeout: Option<Duration>,
-) -> Result<Option<HMODULE>> {
-    let modules = match get_named_modules(handle, timeout) {
-        Ok(m) => m,
-        Err(e) => {
-            return Err(anyhow!(
-                "Obtaining module with name \"{name}\" failed with the following error: \"{e}\""
-            ))
-        }
-    };
+) -> MemOpResult<Option<Module>> {
+    let modules = get_named_modules(handle, timeout)?;
+    Ok(modules
+        .into_iter()
+        .find(|m| m.name.eq_ignore_ascii_case(name)))
+}
 
-    for (mut module_name, module, _) in modules {
-        if stem {
-            module_name = module_name
-                .split("\\")
-                .last()
-                .unwrap_or(&module_name)
-                .to_string();
-        }
+fn rd_u32(h: &SafeHandle, a: usize) -> MemOpResult<u32> {
+    let b = read_bytes(h, a, 4, None)?;
+    Ok(u32::from_le_bytes([b[0], b[1], b[2], b[3]]))
+}
 
-        if module_name == name {
-            return Ok(Some(module));
-        }
+fn rd_u64(h: &SafeHandle, a: usize) -> MemOpResult<u64> {
+    let b = read_bytes(h, a, 8, None)?;
+    Ok(u64::from_le_bytes(b[..8].try_into().unwrap()))
+}
+
+/// Resolve the IAT slot address for import `want` in the PE mapped at `base`, by
+/// walking the import directory. The slot holds the resolved function pointer;
+/// overwriting it redirects every call through that import. Returns `None` if the
+/// import isn't present. (A pointer-redirect hook point — the Rosetta-safe way to
+/// hook on macOS, and usable anywhere.)
+pub fn find_import_slot(
+    handle: &SafeHandle,
+    base: usize,
+    want: &str,
+) -> MemOpResult<Option<usize>> {
+    let h = handle;
+    let lfanew = rd_u32(h, base + 0x3C)? as usize;
+    if &read_bytes(h, base + lfanew, 4, None)?[..] != b"PE\0\0" {
+        return Err(MemOpError::Message("module is not a PE".into()));
     }
-
+    // PE32+ optional header at +24; DataDirectory at optional+112; imports = idx 1.
+    let import_rva = rd_u32(h, base + lfanew + 24 + 112 + 8)? as usize;
+    if import_rva == 0 {
+        return Ok(None);
+    }
+    let mut desc = base + import_rva;
+    // Cap the descriptor walk defensively.
+    for _ in 0..4096 {
+        let oft = rd_u32(h, desc)? as usize;
+        let name_rva = rd_u32(h, desc + 12)? as usize;
+        let ft = rd_u32(h, desc + 16)? as usize;
+        if oft == 0 && name_rva == 0 && ft == 0 {
+            break;
+        }
+        if oft != 0 {
+            let mut i = 0usize;
+            loop {
+                let ent = rd_u64(h, base + oft + i * 8)?;
+                if ent == 0 {
+                    break;
+                }
+                // Skip import-by-ordinal (high bit set); match import-by-name.
+                if ent & (1 << 63) == 0 {
+                    let name_addr = base + (ent as u32 & 0x7FFF_FFFF) as usize + 2;
+                    let nb = read_bytes(h, name_addr, 64, None)?;
+                    let end = nb.iter().position(|&c| c == 0).unwrap_or(nb.len());
+                    if nb[..end].eq_ignore_ascii_case(want.as_bytes()) {
+                        return Ok(Some(base + ft + i * 8));
+                    }
+                }
+                i += 1;
+                if i > 65536 {
+                    break;
+                }
+            }
+        }
+        desc += 20;
+    }
     Ok(None)
 }
