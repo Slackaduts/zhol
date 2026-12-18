@@ -415,10 +415,134 @@ impl HookHandle {
     }
 }
 
+/// Synthetic X11 pointer input for the Linux (XWayland) target: mouseless
+/// clicking of the game window without moving the real pointer. One connection
+/// to `$DISPLAY`; methods take the target window's X11 id and window-relative
+/// coordinates. Linux only.
+#[cfg(target_os = "linux")]
+#[pyclass]
+pub struct X11Input {
+    inner: crate::x11::X11Input,
+}
+
+#[cfg(target_os = "linux")]
+#[pymethods]
+impl X11Input {
+    /// Connect to the display named by `$DISPLAY`.
+    #[new]
+    fn new() -> PyResult<Self> {
+        Ok(Self {
+            inner: crate::x11::X11Input::new().map_err(PyRuntimeError::new_err)?,
+        })
+    }
+
+    /// Synthetic click (press+release) at window-relative (x, y). `button`:
+    /// 1 = left, 2 = middle, 3 = right. `hold_ms` is how long the press is held
+    /// before the release (Wine ignores a zero-duration press). `isolate` makes
+    /// the window pointer-passthrough for the click so the real mouse can't
+    /// disturb it (restored afterwards).
+    #[pyo3(signature = (window, x, y, button=1, hold_ms=40, isolate=true))]
+    fn click(&self, window: u64, x: i32, y: i32, button: u8, hold_ms: u64, isolate: bool) -> PyResult<()> {
+        self.inner
+            .click(window as u32, x as i16, y as i16, button, hold_ms, isolate)
+            .map_err(PyRuntimeError::new_err)
+    }
+
+    /// Synthetic pointer move to window-relative (x, y) — updates the game's
+    /// hover without touching the real pointer.
+    fn move_pointer(&self, window: u64, x: i32, y: i32) -> PyResult<()> {
+        self.inner
+            .motion(window as u32, x as i16, y as i16)
+            .map_err(PyRuntimeError::new_err)
+    }
+
+    /// Let the WM resize the window (`resizable=True`) by clearing the fixed
+    /// min==max WM_NORMAL_HINTS Wine pins a game window with. Re-assert each tick
+    /// to self-heal after the client re-pins them on a resolution change.
+    fn set_resizable(&self, window: u64, resizable: bool) -> PyResult<()> {
+        self.inner
+            .set_resizable(window as u32, resizable)
+            .map_err(PyRuntimeError::new_err)
+    }
+
+    /// Isolate the window from the REAL pointer (`enabled=True`), or restore it.
+    /// While isolated, the user's mouse passes through the game window while our
+    /// synthetic events still drive it. Always restore it (e.g. in a finally) so
+    /// a window isn't left click-through.
+    fn set_passthrough(&self, window: u64, enabled: bool) -> PyResult<()> {
+        self.inner
+            .set_passthrough(window as u32, enabled)
+            .map_err(PyRuntimeError::new_err)
+    }
+
+    /// Press (`press=True`) or release a key (by X keysym, e.g. 0x77 = 'w',
+    /// 0xff51 = Left) synthetically on the window — no focus needed.
+    fn key(&self, window: u64, keysym: u32, press: bool) -> PyResult<()> {
+        self.inner
+            .key(window as u32, keysym, press)
+            .map_err(PyRuntimeError::new_err)
+    }
+
+    /// Tap a key by X keysym: press, hold `hold_ms`, release.
+    #[pyo3(signature = (window, keysym, hold_ms=40))]
+    fn key_tap(&self, window: u64, keysym: u32, hold_ms: u64) -> PyResult<()> {
+        self.inner
+            .key_tap(window as u32, keysym, hold_ms)
+            .map_err(PyRuntimeError::new_err)
+    }
+}
+
+/// Event-driven resolution forcing (Linux). Watches the game window's X resize
+/// events on a native thread and forces the backbuffer to the new size the instant
+/// a drag settles — before Wine snaps the window back to the old aspect. Needs the
+/// ResolutionForcer's hooks already installed; pass their addresses. `stop()` (or
+/// GC) ends the thread.
+#[cfg(target_os = "linux")]
+#[pyclass]
+pub struct ResizeWatcher {
+    inner: Option<crate::resize_watch::ResizeWatcher>,
+}
+
+#[cfg(target_os = "linux")]
+#[pymethods]
+impl ResizeWatcher {
+    #[new]
+    #[pyo3(signature = (pid, window, control_block, manager_ptr, pending_off, debounce_ms = 25))]
+    fn new(
+        pid: u32,
+        window: u64,
+        control_block: usize,
+        manager_ptr: usize,
+        pending_off: usize,
+        debounce_ms: u64,
+    ) -> PyResult<Self> {
+        let inner = crate::resize_watch::ResizeWatcher::start(
+            pid,
+            window as u32,
+            control_block,
+            manager_ptr,
+            pending_off,
+            debounce_ms,
+        )
+        .map_err(PyRuntimeError::new_err)?;
+        Ok(Self { inner: Some(inner) })
+    }
+
+    fn stop(&mut self) {
+        if let Some(mut w) = self.inner.take() {
+            w.stop();
+        }
+    }
+}
+
 #[pymodule]
 fn zhol(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<Process>()?;
     m.add_class::<DType>()?;
     m.add_class::<HookHandle>()?;
+    #[cfg(target_os = "linux")]
+    m.add_class::<X11Input>()?;
+    #[cfg(target_os = "linux")]
+    m.add_class::<ResizeWatcher>()?;
     Ok(())
 }
