@@ -302,6 +302,29 @@ fn macos_import_slots(handle: &SafeHandle) -> MemOpResult<Vec<(usize, u64)>> {
     Ok(v)
 }
 
+// Every RPC temporarily owns the same import slots in a client. A second RPC
+// must not replace those slots or restore them while the first is still waiting.
+#[cfg(any(target_os = "macos", test))]
+static MAC_RPC_LOCKS: std::sync::OnceLock<
+    std::sync::Mutex<std::collections::HashMap<u32, std::sync::Arc<std::sync::Mutex<()>>>>,
+> = std::sync::OnceLock::new();
+
+#[cfg(any(target_os = "macos", test))]
+fn mac_rpc_lock(pid: u32) -> std::sync::Arc<std::sync::Mutex<()>> {
+    MAC_RPC_LOCKS.get_or_init(Default::default)
+        .lock().unwrap().entry(pid).or_default().clone()
+}
+
+#[test]
+fn rpc_ownership_is_shared_only_within_a_client() {
+    let first = mac_rpc_lock(100);
+    let _guard = first.lock().unwrap();
+    assert!(mac_rpc_lock(100).try_lock().is_err());
+    assert!(mac_rpc_lock(101).try_lock().is_ok());
+    drop(_guard);
+    assert!(mac_rpc_lock(100).try_lock().is_ok());
+}
+
 #[cfg(target_os = "macos")]
 pub fn rpc_via_hijack(
     handle: &SafeHandle,
@@ -314,6 +337,13 @@ pub fn rpc_via_hijack(
     if shellcode.is_empty() {
         return Err(MemOpError::Message("empty shellcode".into()));
     }
+
+    let pid = {
+        let process = handle.acquire_with_timeout(T).ok_or(MemOpError::Timeout(T))?;
+        process.pid
+    };
+    let rpc_lock = mac_rpc_lock(pid);
+    let _rpc_guard = rpc_lock.lock().unwrap();
 
     // Resolve the candidate import slots (and their original pointers) once per
     // process and cache them: enumerating 179 modules + parsing the import table on
@@ -543,10 +573,10 @@ pub fn write_code(handle: &SafeHandle, addr: usize, bytes: &[u8]) -> MemOpResult
     }
     let (vp, fic) = wx_funcs(handle)?;
     let shell = build_wx_shellcode(addr as u64, bytes, vp, fic);
-    let ran = rpc_via_hijack(handle, 0, &shell, 0, 0, Duration::from_secs(5))?;
+    let ran = rpc_via_hijack(handle, 0, &shell, 0, 0, Duration::from_secs(120))?;
     if !ran {
         return Err(MemOpError::Message(
-            "write_code: guest W^X RPC did not run within timeout".into(),
+            "write_code: guest W^X RPC did not complete within 120 seconds".into(),
         ));
     }
     Ok(())
@@ -572,10 +602,10 @@ pub fn write_code_batch(handle: &SafeHandle, patches: &[(usize, Vec<u8>)]) -> Me
     }
     let (vp, fic) = wx_funcs(handle)?;
     let shell = build_wx_batch_shellcode(&patches, vp, fic);
-    let ran = rpc_via_hijack(handle, 0, &shell, 0, 0, Duration::from_secs(5))?;
+    let ran = rpc_via_hijack(handle, 0, &shell, 0, 0, Duration::from_secs(120))?;
     if !ran {
         return Err(MemOpError::Message(
-            "write_code_batch: guest W^X RPC did not run within timeout".into(),
+            "write_code_batch: guest W^X RPC did not complete within 120 seconds".into(),
         ));
     }
     Ok(())
