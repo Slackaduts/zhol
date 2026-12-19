@@ -217,13 +217,17 @@ pub fn rpc_via_hijack(
 
 /// Win64 detour: run `shell` once (guarded by `done`), preserving the import's arg
 /// registers, then tail-call `original`. Entry rsp is 16n+8 (post-`call [slot]`).
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", test))]
 fn build_detour(done: u64, shell: u64, original: u64) -> Vec<u8> {
     let mut c = Vec::new();
     c.extend_from_slice(&[0x51, 0x52, 0x41, 0x50, 0x41, 0x51]); // push rcx;rdx;r8;r9
-    c.extend_from_slice(&[0x48, 0xB8]);
-    c.extend_from_slice(&done.to_le_bytes()); // mov rax, done
-    c.extend_from_slice(&[0x80, 0x38, 0x00]); // cmp byte[rax],0
+    // Claim before calling: the shell can itself call a redirected import, and
+    // another game thread may reach a different slot at the same time.
+    // 0 = pending, 2 = executing, 1 = returned (the host waits for 1).
+    c.extend_from_slice(&[0x49, 0xBA]);
+    c.extend_from_slice(&done.to_le_bytes()); // mov r10, done
+    c.extend_from_slice(&[0x31, 0xC0, 0x41, 0xB3, 0x02]); // xor eax,eax; mov r11b,2
+    c.extend_from_slice(&[0xF0, 0x45, 0x0F, 0xB0, 0x1A]); // lock cmpxchg byte[r10],r11b
     c.extend_from_slice(&[0x75, 0x29]); // jne +41 (skip guarded block)
     // guarded block (41 bytes): align, 32B shadow, call shell once, done=1
     c.extend_from_slice(&[0x55, 0x48, 0x89, 0xE5, 0x48, 0x83, 0xE4, 0xF0, 0x48, 0x83, 0xEC, 0x20]);
@@ -626,5 +630,69 @@ mod tests {
         assert_eq!(&t[post_start..post_start + 12], &post);
         // The jnz skips exactly the guarded block (lands on popfq).
         assert_eq!(27 + guarded_len, post_start);
+    }
+}
+
+// Execute the macOS Win64 trampoline on x86 Linux as well: these tests exercise
+// reentrant and concurrent imports without needing a live Wine process.
+#[cfg(all(test, target_os = "linux", target_arch = "x86_64"))]
+mod detour_tests {
+    use super::build_detour;
+    use std::sync::atomic::{AtomicU8, AtomicUsize, Ordering};
+
+    static DONE: AtomicU8 = AtomicU8::new(0);
+    static ENTRY: AtomicUsize = AtomicUsize::new(0);
+    static CALLS: AtomicUsize = AtomicUsize::new(0);
+    static ORIGINAL_CALLS: AtomicUsize = AtomicUsize::new(0);
+
+    extern "win64" fn original() -> u64 {
+        ORIGINAL_CALLS.fetch_add(1, Ordering::SeqCst);
+        123
+    }
+
+    extern "win64" fn shell() {
+        let invocation = CALLS.fetch_add(1, Ordering::SeqCst);
+        // Bound recursion so the old broken guard fails rather than overflowing.
+        if invocation == 0 {
+            let entry: extern "win64" fn() -> u64 = unsafe {
+                std::mem::transmute(ENTRY.load(Ordering::SeqCst))
+            };
+            entry();
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+    }
+
+    #[test]
+    fn detour_claims_once_before_reentrant_and_concurrent_calls() {
+        let code = build_detour(
+            &DONE as *const AtomicU8 as u64,
+            shell as *const () as u64,
+            original as *const () as u64,
+        );
+        unsafe {
+            let page = libc::mmap(
+                std::ptr::null_mut(), 4096, libc::PROT_READ | libc::PROT_WRITE,
+                libc::MAP_PRIVATE | libc::MAP_ANONYMOUS, -1, 0,
+            );
+            assert_ne!(page, libc::MAP_FAILED);
+            std::ptr::copy_nonoverlapping(code.as_ptr(), page.cast::<u8>(), code.len());
+            assert_eq!(libc::mprotect(page, 4096, libc::PROT_READ | libc::PROT_EXEC), 0);
+            ENTRY.store(page as usize, Ordering::SeqCst);
+            let entry: extern "win64" fn() -> u64 = std::mem::transmute(page);
+            let barrier = std::sync::Barrier::new(16);
+            let barrier = &barrier;
+            std::thread::scope(|inner| {
+                    for _ in 0..16 {
+                        inner.spawn(move || {
+                            barrier.wait();
+                            assert_eq!(entry(), 123);
+                        });
+                    }
+            });
+            assert_eq!(DONE.load(Ordering::SeqCst), 1);
+            assert_eq!(CALLS.load(Ordering::SeqCst), 1);
+            assert_eq!(ORIGINAL_CALLS.load(Ordering::SeqCst), 17);
+            assert_eq!(libc::munmap(page, 4096), 0);
+        }
     }
 }
