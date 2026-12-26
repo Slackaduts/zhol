@@ -96,6 +96,9 @@ pub struct Process {
     /// them all (see `Drop`). Each is also owned by the `HookHandle` returned to
     /// Python; `unhook` is idempotent, so double-revert is harmless.
     installed: Mutex<Vec<Arc<RawHook>>>,
+    /// Whether [`Process::suspend`] stopped the target, so teardown never leaves
+    /// it frozen.
+    suspended: Mutex<bool>,
 }
 
 #[pymethods]
@@ -107,6 +110,7 @@ impl Process {
             handle: SafeHandle::from_pid(pid).map_err(err)?,
             pid,
             installed: Mutex::new(Vec::new()),
+            suspended: Mutex::new(false),
         })
     }
 
@@ -305,6 +309,42 @@ impl Process {
         platform::reclaim_cave(&self.handle, addr).map_err(err)
     }
 
+    /// Stop every thread of the target until `resume()`. Idempotent. Memory can
+    /// still be read and written, but nothing that waits for the target to run
+    /// something (`rpc_via_hijack`, and `write_code` on macOS) will complete.
+    fn suspend(&self, py: Python<'_>) -> PyResult<()> {
+        py.allow_threads(|| {
+            let mut suspended = self.suspended.lock();
+            if !*suspended {
+                platform::suspend(&self.handle)?;
+                *suspended = true;
+            }
+            Ok(())
+        })
+        .map_err(err)
+    }
+
+    /// Undo `suspend()`. Idempotent.
+    fn resume(&self, py: Python<'_>) -> PyResult<()> {
+        py.allow_threads(|| {
+            let mut suspended = self.suspended.lock();
+            if *suspended {
+                platform::resume(&self.handle)?;
+                *suspended = false;
+            }
+            Ok(())
+        })
+        .map_err(err)
+    }
+
+    /// The address each thread will continue at. Only meaningful while suspended:
+    /// check it before patching code, since a thread partway through the replaced
+    /// bytes resumes in the middle of the new ones. Not available on macOS.
+    fn instruction_pointers(&self, py: Python<'_>) -> PyResult<Vec<usize>> {
+        py.allow_threads(|| platform::instruction_pointers(&self.handle))
+            .map_err(err)
+    }
+
     /// Install a managed code-cave hook from caller-supplied `shellcode`.
     ///
     /// `replaced_len` bytes (>= 5) at `site` are captured and overwritten with a
@@ -377,6 +417,9 @@ impl Drop for Process {
         // unwrap. SIGKILL / hard crash can't be covered — no destructor runs.
         for hook in self.installed.lock().iter() {
             let _ = hook.unhook();
+        }
+        if *self.suspended.lock() {
+            let _ = platform::resume(&self.handle);
         }
     }
 }

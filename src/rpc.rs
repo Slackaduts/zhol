@@ -102,6 +102,45 @@ fn build_trampoline(done_addr: usize, shell_addr: usize, orig: &[u8], ret_addr: 
     out
 }
 
+/// How long to keep waiting for threads to leave code that is about to change.
+#[cfg(not(target_os = "macos"))]
+const PAUSE_TIMEOUT: Duration = Duration::from_secs(1);
+
+/// Run `change` with the target paused and no thread inside any `(addr, len)` of
+/// `ranges`; one stopped partway through those bytes would resume in the middle
+/// of whatever replaced them. If a thread never leaves, or the target cannot be
+/// paused, `change` still runs: it also has to undo a planted site.
+#[cfg(not(target_os = "macos"))]
+fn paused_outside<R>(
+    handle: &SafeHandle,
+    ranges: &[(usize, usize)],
+    change: impl FnOnce() -> R,
+) -> R {
+    struct Resume<'a>(&'a SafeHandle);
+    impl Drop for Resume<'_> {
+        fn drop(&mut self) {
+            let _ = platform::resume(self.0);
+        }
+    }
+
+    let deadline = Instant::now() + PAUSE_TIMEOUT;
+    loop {
+        if platform::suspend(handle).is_err() {
+            return change();
+        }
+        let paused = Resume(handle);
+        let inside = platform::instruction_pointers(handle).is_ok_and(|ips| {
+            ips.iter()
+                .any(|ip| ranges.iter().any(|&(at, len)| (at..at + len).contains(ip)))
+        });
+        if !inside || Instant::now() >= deadline {
+            return change();
+        }
+        drop(paused);
+        std::thread::sleep(Duration::from_millis(1));
+    }
+}
+
 #[cfg(not(target_os = "macos"))]
 /// Restores the site and reclaims cave slots on every exit path (incl. panic).
 struct Cleanup<'a> {
@@ -109,18 +148,28 @@ struct Cleanup<'a> {
     site: usize,
     orig: Vec<u8>,
     planted: bool,
-    slots: Vec<usize>,
+    /// `(addr, len)` of each cave block.
+    slots: Vec<(usize, usize)>,
 }
 
 #[cfg(not(target_os = "macos"))]
 impl Drop for Cleanup<'_> {
     fn drop(&mut self) {
         // Panic-safe: a panic in drop aborts the process, so never unwrap here.
+        let restore = || {
+            if self.planted {
+                let _ = write_bytes(self.handle, self.site, &self.orig, T);
+            }
+            for &(slot, _) in &self.slots {
+                let _ = platform::reclaim_cave(self.handle, slot);
+            }
+        };
         if self.planted {
-            let _ = write_bytes(self.handle, self.site, &self.orig, T);
-        }
-        for &slot in &self.slots {
-            let _ = platform::reclaim_cave(self.handle, slot);
+            let mut ranges = self.slots.clone();
+            ranges.push((self.site, self.orig.len()));
+            paused_outside(self.handle, &ranges, restore);
+        } else {
+            restore();
         }
     }
 }
@@ -159,7 +208,7 @@ pub fn rpc_via_hijack(
 
     // Shellcode slot — EXECUTABLE (the trampoline calls it): code cave.
     let shell_addr = platform::alloc_code(handle, shellcode.len())?;
-    cu.slots.push(shell_addr);
+    cu.slots.push((shell_addr, shellcode.len()));
     write_bytes(handle, shell_addr, shellcode, T)?;
 
     // Guard byte (allocate one if the caller didn't supply it), zeroed. The
@@ -167,7 +216,7 @@ pub fn rpc_via_hijack(
     // data cave, not the r-x code cave.
     let done = if done_addr == 0 {
         let a = platform::alloc(handle, 8)?;
-        cu.slots.push(a);
+        cu.slots.push((a, 8));
         a
     } else {
         done_addr
@@ -178,7 +227,7 @@ pub fn rpc_via_hijack(
     let ret_addr = site + orig_len;
     let tramp = build_trampoline(done, shell_addr, &orig, ret_addr);
     let tramp_addr = platform::alloc_code(handle, tramp.len())?;
-    cu.slots.push(tramp_addr);
+    cu.slots.push((tramp_addr, tramp.len()));
     write_bytes(handle, tramp_addr, &tramp, T)?;
 
     // Plant the jump into the trampoline (point of no return → arm restore).
@@ -187,8 +236,11 @@ pub fn rpc_via_hijack(
     patch.push(0xE9);
     patch.extend_from_slice(&site_rel.to_le_bytes());
     patch.resize(orig_len, 0x90);
-    write_bytes(handle, site, &patch, T)?;
+    // Armed first: a partial write has to be undone too.
     cu.planted = true;
+    paused_outside(handle, &[(site, orig_len)], || {
+        write_bytes(handle, site, &patch, T)
+    })?;
 
     // Poll the guard byte until it flips or we time out.
     let start = Instant::now();

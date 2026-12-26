@@ -19,7 +19,7 @@ smol = { version = "2.0.2", optional = true }
 
 # Windows memory manipulation is done through the Win32 API.
 [target.'cfg(windows)'.dependencies]
-windows = { version = "0.58.0", features = ["Win32", "Win32_System", "Win32_System_Diagnostics_ToolHelp", "Win32_System_ProcessStatus", "Win32_System_Threading", "Win32_System_Memory", "Win32_System_Diagnostics", "Win32_System_Diagnostics_Debug"] }
+windows = { version = "0.58.0", features = ["Win32", "Win32_System", "Win32_System_Diagnostics_ToolHelp", "Win32_System_ProcessStatus", "Win32_System_Threading", "Win32_System_Memory", "Win32_System_Diagnostics", "Win32_System_Diagnostics_Debug", "Win32_System_Kernel"] }
 windows-result = "0.3.4"
 
 # On Linux the target is reached through /proc/<pid>/mem and /proc/<pid>/maps;

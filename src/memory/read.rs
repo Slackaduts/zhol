@@ -20,6 +20,13 @@ pub fn read_bytes(
     size: usize,
     timeout: Option<Duration>,
 ) -> MemOpResult<Vec<u8>> {
+    // Unix answers a readiness check by parsing the target's whole memory map,
+    // which costs far more than the read, so only fall back to it when needed.
+    #[cfg(unix)]
+    if let Ok(bytes) = platform::read_mem(handle, addr, size, timeout) {
+        return Ok(bytes);
+    }
+
     // Best-effort readiness wait; the platform read itself is authoritative and
     // (on Unix) tolerates holes within the range.
     let _ = wait_for_safe_mem(handle, addr, timeout, false);

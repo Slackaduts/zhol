@@ -858,3 +858,35 @@ mod tests {
         assert!(r.is_some());
     }
 }
+
+/// Stop every thread of the target. Nothing that runs code in the guest
+/// (`write_code`, the RPC) can complete until it is resumed.
+pub fn suspend(handle: &SafeHandle) -> MemOpResult<()> {
+    let guard = acquire(handle, Some(Duration::from_secs(2)))?;
+    if guard.pid == std::process::id() {
+        return Err(MemOpError::Message("cannot suspend the calling process".into()));
+    }
+    let kr = unsafe { mach2::task::task_suspend(guard.task) };
+    if kr != KERN_SUCCESS {
+        return Err(MemOpError::Os(format!("task_suspend failed (kr={kr})")));
+    }
+    Ok(())
+}
+
+/// Let a target stopped by [`suspend`] run again.
+pub fn resume(handle: &SafeHandle) -> MemOpResult<()> {
+    let guard = acquire(handle, Some(Duration::from_secs(2)))?;
+    let kr = unsafe { mach2::task::task_resume(guard.task) };
+    if kr != KERN_SUCCESS {
+        return Err(MemOpError::Os(format!("task_resume failed (kr={kr})")));
+    }
+    Ok(())
+}
+
+/// Unavailable: under Rosetta a thread's program counter is in translated ARM
+/// code, which says nothing about the guest instruction it stands for.
+pub fn instruction_pointers(_handle: &SafeHandle) -> MemOpResult<Vec<usize>> {
+    Err(MemOpError::Message(
+        "instruction_pointers is not available on macOS".into(),
+    ))
+}

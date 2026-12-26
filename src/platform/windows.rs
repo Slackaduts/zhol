@@ -8,10 +8,13 @@
 use std::time::Duration;
 
 use windows::core::PWSTR;
-use windows::Win32::Foundation::{GetLastError, HANDLE, HMODULE};
+use windows::Win32::Foundation::{CloseHandle, GetLastError, HANDLE, HMODULE};
 use windows::Win32::System::Diagnostics::Debug::{
     FormatMessageW, ReadProcessMemory, WriteProcessMemory, FORMAT_MESSAGE_ALLOCATE_BUFFER,
     FORMAT_MESSAGE_FROM_SYSTEM, FORMAT_MESSAGE_IGNORE_INSERTS,
+};
+use windows::Win32::System::Diagnostics::ToolHelp::{
+    CreateToolhelp32Snapshot, Thread32First, Thread32Next, TH32CS_SNAPTHREAD, THREADENTRY32,
 };
 use windows::Win32::System::Memory::{
     VirtualAllocEx, VirtualFreeEx, VirtualProtectEx, VirtualQueryEx, MEMORY_BASIC_INFORMATION,
@@ -22,8 +25,9 @@ use windows::Win32::System::ProcessStatus::{
     EnumProcessModules, GetModuleFileNameExA, GetModuleInformation, MODULEINFO,
 };
 use windows::Win32::System::Threading::{
-    OpenProcess, PROCESS_QUERY_INFORMATION, PROCESS_VM_OPERATION, PROCESS_VM_READ,
-    PROCESS_VM_WRITE,
+    GetProcessId, IsWow64Process, OpenProcess, OpenThread, ResumeThread, SuspendThread,
+    PROCESS_QUERY_INFORMATION, PROCESS_VM_OPERATION, PROCESS_VM_READ, PROCESS_VM_WRITE,
+    THREAD_GET_CONTEXT, THREAD_QUERY_INFORMATION, THREAD_SUSPEND_RESUME,
 };
 
 use super::{Module, Protect, Region};
@@ -286,4 +290,141 @@ pub fn protect(
 /// cave to register. Present for cross-platform signature parity.
 pub fn register_cave(_handle: &SafeHandle, _start: usize, _size: usize) -> MemOpResult<()> {
     Ok(())
+}
+
+/// `CONTEXT` has to be 16-byte aligned, which the binding does not guarantee.
+#[cfg(target_arch = "x86_64")]
+#[repr(C, align(16))]
+struct AlignedContext(windows::Win32::System::Diagnostics::Debug::CONTEXT);
+
+struct ThreadHandle(HANDLE);
+impl Drop for ThreadHandle {
+    fn drop(&mut self) {
+        let _ = unsafe { CloseHandle(self.0) };
+    }
+}
+
+fn target_pid(handle: &SafeHandle) -> MemOpResult<u32> {
+    let guard = acquire(handle, Some(Duration::from_secs(2)))?;
+    match unsafe { GetProcessId(guard.handle) } {
+        0 => Err(last_error()),
+        pid => Ok(pid),
+    }
+}
+
+fn thread_ids(pid: u32) -> MemOpResult<Vec<u32>> {
+    let os = |e: windows::core::Error| MemOpError::Os(format!("thread snapshot: {e}"));
+    let snapshot =
+        ThreadHandle(unsafe { CreateToolhelp32Snapshot(TH32CS_SNAPTHREAD, 0) }.map_err(os)?);
+    let mut entry = THREADENTRY32 {
+        dwSize: std::mem::size_of::<THREADENTRY32>() as u32,
+        ..Default::default()
+    };
+    let mut ids = Vec::new();
+    let mut more = unsafe { Thread32First(snapshot.0, &mut entry) }.is_ok();
+    while more {
+        if entry.th32OwnerProcessID == pid {
+            ids.push(entry.th32ThreadID);
+        }
+        more = unsafe { Thread32Next(snapshot.0, &mut entry) }.is_ok();
+    }
+    Ok(ids)
+}
+
+/// `None` when the thread has exited since it was listed.
+fn open_thread(tid: u32) -> Option<ThreadHandle> {
+    unsafe {
+        OpenThread(
+            THREAD_SUSPEND_RESUME | THREAD_GET_CONTEXT | THREAD_QUERY_INFORMATION,
+            false,
+            tid,
+        )
+    }
+    .ok()
+    .map(ThreadHandle)
+}
+
+fn resume_threads(tids: &[u32]) {
+    for thread in tids.iter().filter_map(|&tid| open_thread(tid)) {
+        unsafe { ResumeThread(thread.0) };
+    }
+}
+
+/// Stop every thread of the target.
+pub fn suspend(handle: &SafeHandle) -> MemOpResult<()> {
+    let pid = target_pid(handle)?;
+    if pid == std::process::id() {
+        return Err(MemOpError::Message("cannot suspend the calling process".into()));
+    }
+    // A thread not yet stopped can still start others: repeat until none are new.
+    let mut stopped: Vec<u32> = Vec::new();
+    loop {
+        let ids = match thread_ids(pid) {
+            Ok(ids) => ids,
+            Err(e) => {
+                resume_threads(&stopped);
+                return Err(e);
+            }
+        };
+        let fresh: Vec<u32> = ids.into_iter().filter(|t| !stopped.contains(t)).collect();
+        if fresh.is_empty() {
+            return Ok(());
+        }
+        for tid in fresh {
+            if let Some(thread) = open_thread(tid) {
+                if unsafe { SuspendThread(thread.0) } == u32::MAX {
+                    let e = last_error();
+                    resume_threads(&stopped);
+                    return Err(e);
+                }
+            }
+            stopped.push(tid);
+        }
+    }
+}
+
+/// Let a target stopped by [`suspend`] run again.
+pub fn resume(handle: &SafeHandle) -> MemOpResult<()> {
+    resume_threads(&thread_ids(target_pid(handle)?)?);
+    Ok(())
+}
+
+/// Where each thread of a suspended target will continue executing.
+#[cfg(target_arch = "x86_64")]
+pub fn instruction_pointers(handle: &SafeHandle) -> MemOpResult<Vec<usize>> {
+    use windows::Win32::System::Diagnostics::Debug::{
+        GetThreadContext, Wow64GetThreadContext, CONTEXT_CONTROL_AMD64, WOW64_CONTEXT,
+        WOW64_CONTEXT_CONTROL,
+    };
+    let mut wow64 = windows::Win32::Foundation::BOOL(0);
+    {
+        let guard = acquire(handle, Some(Duration::from_secs(2)))?;
+        unsafe { IsWow64Process(guard.handle, &mut wow64) }
+            .map_err(|e| MemOpError::Os(format!("IsWow64Process: {e}")))?;
+    }
+    let os = |e: windows::core::Error| MemOpError::Os(format!("thread context: {e}"));
+    let mut out = Vec::new();
+    for thread in thread_ids(target_pid(handle)?)?.into_iter().filter_map(open_thread) {
+        if wow64.as_bool() {
+            let mut context = WOW64_CONTEXT {
+                ContextFlags: WOW64_CONTEXT_CONTROL,
+                ..Default::default()
+            };
+            unsafe { Wow64GetThreadContext(thread.0, &mut context) }.map_err(os)?;
+            out.push(context.Eip as usize);
+        } else {
+            let mut context = AlignedContext(Default::default());
+            context.0.ContextFlags = CONTEXT_CONTROL_AMD64;
+            unsafe { GetThreadContext(thread.0, &mut context.0) }.map_err(os)?;
+            out.push(context.0.Rip as usize);
+        }
+    }
+    Ok(out)
+}
+
+#[cfg(not(target_arch = "x86_64"))]
+pub fn instruction_pointers(_handle: &SafeHandle) -> MemOpResult<Vec<usize>> {
+    Err(MemOpError::Message(
+        "instruction_pointers is only available in x86-64 builds".into(),
+    ))
 }

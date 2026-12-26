@@ -368,6 +368,9 @@ pub fn query_region(
 
 /// Smallest trailing-padding run worth treating as a usable cave.
 const MIN_CAVE: u64 = 0x400;
+/// Data scratch only needs room for a handful of pointer-sized export slots; a
+/// 32-bit client's `.data` alignment gap can be a few hundred bytes.
+const MIN_DATA_CAVE: u64 = 0x40;
 
 /// A bump allocator over one run of executable-section padding in the target,
 /// with a free list so reclaimed blocks are reused before the arena grows.
@@ -379,6 +382,9 @@ struct Cave {
     live: HashMap<u64, u64>,
     /// (addr, capacity) blocks returned via `reclaim_cave`, reused before bumping.
     free_list: Vec<(u64, u64)>,
+    /// Found by scanning for zeroed padding, as the next session will have to:
+    /// whatever is left behind here is space it cannot use.
+    scanned: bool,
 }
 
 impl Cave {
@@ -388,6 +394,7 @@ impl Cave {
             end,
             live: HashMap::new(),
             free_list: Vec::new(),
+            scanned: true,
         }
     }
 
@@ -566,15 +573,17 @@ fn find_cave(target: &Target, writable: bool) -> MemOpResult<Cave> {
             }
         };
         let run = span_end.saturating_sub(pad_start);
-        if run >= MIN_CAVE && best.map_or(true, |(s, e)| (e - s) < run) {
+        let min_cave = if writable { MIN_DATA_CAVE } else { MIN_CAVE };
+        if run >= min_cave && best.map_or(true, |(s, e)| (e - s) < run) {
             best = Some((pad_start, span_end));
         }
     }
 
     let (start, end) = best.ok_or_else(|| {
         MemOpError::Message(format!(
-            "no {} padding >= {MIN_CAVE:#x} bytes found for a cave",
-            if writable { "writable-section" } else { "executable-section" }
+            "no {} padding >= {:#x} bytes found for a cave",
+            if writable { "writable-section" } else { "executable-section" },
+            if writable { MIN_DATA_CAVE } else { MIN_CAVE }
         ))
     })?;
     Ok(Cave::new(start, end))
@@ -643,6 +652,9 @@ pub fn reclaim_cave(handle: &SafeHandle, addr: usize) -> MemOpResult<()> {
         // The block belongs to exactly one of the two caves; return it there.
         for cave in [pc.data.as_mut(), pc.code.as_mut()].into_iter().flatten() {
             if let Some(cap) = cave.live.remove(&(addr as u64)) {
+                if cave.scanned {
+                    let _ = guard.mem.write_all_at(&vec![0u8; cap as usize], addr as u64);
+                }
                 cave.free_list.push((addr as u64, cap));
                 break;
             }
@@ -672,6 +684,134 @@ pub fn register_cave(handle: &SafeHandle, start: usize, size: usize) -> MemOpRes
     let guard = acquire(handle, Some(Duration::from_secs(2)))?;
     // Override the executable CODE cave; the writable data cave is untouched.
     caves().lock().entry(guard.pid).or_default().code =
-        Some(Cave::new(start as u64, (start + size) as u64));
+        Some(Cave {
+            scanned: false,
+            ..Cave::new(start as u64, (start + size) as u64)
+        });
     Ok(())
+}
+
+/// How long a stop may take to reach every thread before it is called off. A
+/// thread in an uninterruptible syscall only stops once that returns.
+const SUSPEND_TIMEOUT: Duration = Duration::from_secs(1);
+
+fn signal(pid: u32, sig: libc::c_int) -> MemOpResult<()> {
+    if unsafe { libc::kill(pid as libc::pid_t, sig) } == 0 {
+        Ok(())
+    } else {
+        Err(last_error())
+    }
+}
+
+/// Thread ids of `pid` that are still alive.
+fn thread_ids(pid: u32) -> MemOpResult<Vec<u32>> {
+    let dir = std::fs::read_dir(format!("/proc/{pid}/task"))
+        .map_err(|e| MemOpError::Os(format!("read /proc/{pid}/task: {e}")))?;
+    Ok(dir
+        .flatten()
+        .filter_map(|e| e.file_name().to_str()?.parse().ok())
+        .collect())
+}
+
+/// Scheduler state letter of one thread; `None` once it has exited.
+fn thread_state(pid: u32, tid: u32) -> Option<u8> {
+    let stat = std::fs::read_to_string(format!("/proc/{pid}/task/{tid}/stat")).ok()?;
+    // The name before the state is parenthesised and may itself contain ") ".
+    stat.rsplit_once(") ")?.1.bytes().next()
+}
+
+/// Stop every thread of the target, returning once all of them have stopped.
+pub fn suspend(handle: &SafeHandle) -> MemOpResult<()> {
+    let pid = acquire(handle, Some(Duration::from_secs(2)))?.pid;
+    if pid == std::process::id() {
+        return Err(MemOpError::Message("cannot suspend the calling process".into()));
+    }
+    signal(pid, libc::SIGSTOP)?;
+    let deadline = std::time::Instant::now() + SUSPEND_TIMEOUT;
+    loop {
+        let stopped = thread_ids(pid)?.into_iter().all(|tid| {
+            matches!(thread_state(pid, tid), None | Some(b'T' | b't' | b'Z' | b'X'))
+        });
+        if stopped {
+            return Ok(());
+        }
+        if std::time::Instant::now() >= deadline {
+            signal(pid, libc::SIGCONT)?;
+            return Err(MemOpError::Timeout(Some(SUSPEND_TIMEOUT)));
+        }
+        std::thread::sleep(Duration::from_micros(200));
+    }
+}
+
+/// Let a target stopped by [`suspend`] run again.
+pub fn resume(handle: &SafeHandle) -> MemOpResult<()> {
+    let pid = acquire(handle, Some(Duration::from_secs(2)))?.pid;
+    signal(pid, libc::SIGCONT)
+}
+
+/// Where each thread of a suspended target will continue executing.
+pub fn instruction_pointers(handle: &SafeHandle) -> MemOpResult<Vec<usize>> {
+    let pid = acquire(handle, Some(Duration::from_secs(2)))?.pid;
+    let mut out = Vec::new();
+    for tid in thread_ids(pid)? {
+        let path = format!("/proc/{pid}/task/{tid}/syscall");
+        let line = match std::fs::read_to_string(&path) {
+            Ok(line) => line,
+            Err(_) if matches!(thread_state(pid, tid), None | Some(b'Z' | b'X')) => continue,
+            Err(e) => return Err(MemOpError::Os(format!("read {path}: {e}"))),
+        };
+        // "<nr> <args…> <sp> <pc>", or "-1 <sp> <pc>" outside a syscall.
+        let pc = line
+            .split_whitespace()
+            .last()
+            .and_then(|w| w.strip_prefix("0x"))
+            .and_then(|w| usize::from_str_radix(w, 16).ok())
+            .ok_or_else(|| {
+                MemOpError::Message(format!("thread {tid} is running; suspend the process first"))
+            })?;
+        out.push(pc);
+    }
+    Ok(out)
+}
+
+#[cfg(test)]
+mod suspend_tests {
+    use super::*;
+
+    struct Child(std::process::Child);
+    impl Drop for Child {
+        fn drop(&mut self) {
+            let _ = self.0.kill();
+            let _ = self.0.wait();
+        }
+    }
+
+    #[test]
+    fn suspends_reports_and_resumes() {
+        let child = Child(
+            std::process::Command::new("sh")
+                .args(["-c", "while :; do :; done"])
+                .spawn()
+                .unwrap(),
+        );
+        let pid = child.0.id();
+        let handle = SafeHandle::from_pid(pid).unwrap();
+        suspend(&handle).unwrap();
+        assert_eq!(thread_state(pid, pid), Some(b'T'));
+        let before = instruction_pointers(&handle).unwrap();
+        assert_eq!(before.len(), 1);
+        let region = query_region(&handle, before[0], None).unwrap();
+        assert!(region.executable);
+        std::thread::sleep(Duration::from_millis(20));
+        assert_eq!(instruction_pointers(&handle).unwrap(), before);
+        resume(&handle).unwrap();
+        std::thread::sleep(Duration::from_millis(50));
+        assert_eq!(thread_state(pid, pid), Some(b'R'));
+    }
+
+    #[test]
+    fn refuses_to_suspend_itself() {
+        let handle = SafeHandle::from_pid(std::process::id()).unwrap();
+        assert!(suspend(&handle).is_err());
+    }
 }
