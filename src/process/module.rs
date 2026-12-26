@@ -43,6 +43,12 @@ fn rd_u64(h: &SafeHandle, a: usize) -> MemOpResult<u64> {
     Ok(u64::from_le_bytes(b[..8].try_into().unwrap()))
 }
 
+/// Whether the module at `base` is a 32-bit PE image.
+pub fn is_pe32(handle: &SafeHandle, base: usize) -> MemOpResult<bool> {
+    let lfanew = rd_u32(handle, base + 0x3C)? as usize;
+    Ok(rd_u32(handle, base + lfanew + 24)? as u16 == 0x10B)
+}
+
 /// Resolve the IAT slot address for import `want` in the PE mapped at `base`, by
 /// walking the import directory. The slot holds the resolved function pointer;
 /// overwriting it redirects every call through that import. Returns `None` if the
@@ -58,8 +64,10 @@ pub fn find_import_slot(
     if &read_bytes(h, base + lfanew, 4, None)?[..] != b"PE\0\0" {
         return Err(MemOpError::Message("module is not a PE".into()));
     }
-    // PE32+ optional header at +24; DataDirectory at optional+112; imports = idx 1.
-    let import_rva = rd_u32(h, base + lfanew + 24 + 112 + 8)? as usize;
+    // Optional header at +24; DataDirectory at optional+112 (PE32: +96); imports = idx 1.
+    let pe32 = is_pe32(h, base)?;
+    let (directory, width) = if pe32 { (96, 4) } else { (112, 8) };
+    let import_rva = rd_u32(h, base + lfanew + 24 + directory + 8)? as usize;
     if import_rva == 0 {
         return Ok(None);
     }
@@ -75,7 +83,13 @@ pub fn find_import_slot(
         if oft != 0 {
             let mut i = 0usize;
             loop {
-                let ent = rd_u64(h, base + oft + i * 8)?;
+                // An import by ordinal has the entry's highest bit set; keep it at bit 63.
+                let ent = if pe32 {
+                    let ent = rd_u32(h, base + oft + i * width)? as u64;
+                    (ent & 0x7FFF_FFFF) | (ent >> 31 << 63)
+                } else {
+                    rd_u64(h, base + oft + i * width)?
+                };
                 if ent == 0 {
                     break;
                 }
@@ -85,7 +99,7 @@ pub fn find_import_slot(
                     let nb = read_bytes(h, name_addr, 64, None)?;
                     let end = nb.iter().position(|&c| c == 0).unwrap_or(nb.len());
                     if nb[..end].eq_ignore_ascii_case(want.as_bytes()) {
-                        return Ok(Some(base + ft + i * 8));
+                        return Ok(Some(base + ft + i * width));
                     }
                 }
                 i += 1;

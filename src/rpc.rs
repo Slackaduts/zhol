@@ -483,15 +483,16 @@ fn read_cstr(handle: &SafeHandle, addr: usize) -> MemOpResult<Vec<u8>> {
 /// Resolve an export by name from a PE module's export directory in the target.
 /// Export names are sorted, so binary-search them (~log2(n) reads).
 #[cfg(target_os = "macos")]
-fn resolve_export(handle: &SafeHandle, base: usize, name: &str) -> MemOpResult<Option<u64>> {
+pub(crate) fn resolve_export(handle: &SafeHandle, base: usize, name: &str) -> MemOpResult<Option<u64>> {
     let u32_at = |off: usize| -> MemOpResult<u32> {
         let b = read_bytes(handle, off, 4, T)?;
         Ok(u32::from_le_bytes(b[..4].try_into().unwrap()))
     };
     let e_lfanew = u32_at(base + 0x3C)? as usize;
     let pe = base + e_lfanew;
-    // PE32+ optional header starts at pe+24; DataDirectory[0] (export) is at +0x70.
-    let exp_rva = u32_at(pe + 24 + 0x70)? as usize;
+    // Optional header starts at pe+24; DataDirectory[0] (export) is at +0x70 (PE32: +0x60).
+    let directory = if crate::process::module::is_pe32(handle, base)? { 0x60 } else { 0x70 };
+    let exp_rva = u32_at(pe + 24 + directory)? as usize;
     if exp_rva == 0 {
         return Ok(None);
     }
@@ -623,6 +624,9 @@ pub fn write_code(handle: &SafeHandle, addr: usize, bytes: &[u8]) -> MemOpResult
             "write_code: patch must be ≤127 bytes (one W^X shellcode call)".into(),
         ));
     }
+    if crate::wow::is_32bit(handle)? {
+        return crate::wow::write_code_batch(handle, &[(addr, bytes.to_vec())]);
+    }
     let (vp, fic) = wx_funcs(handle)?;
     let shell = build_wx_shellcode(addr as u64, bytes, vp, fic);
     let ran = rpc_via_hijack(handle, 0, &shell, 0, 0, Duration::from_secs(120))?;
@@ -651,6 +655,9 @@ pub fn write_code_batch(handle: &SafeHandle, patches: &[(usize, Vec<u8>)]) -> Me
         return Err(MemOpError::Message(
             "write_code_batch: each patch must be ≤127 bytes".into(),
         ));
+    }
+    if crate::wow::is_32bit(handle)? {
+        return crate::wow::write_code_batch(handle, &patches);
     }
     let (vp, fic) = wx_funcs(handle)?;
     let shell = build_wx_batch_shellcode(&patches, vp, fic);

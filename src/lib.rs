@@ -6,6 +6,8 @@ pub mod memory;
 pub mod platform;
 pub mod raw_hook;
 pub mod rpc;
+#[cfg(target_os = "macos")]
+pub mod wow;
 #[cfg(target_os = "linux")]
 pub mod x11;
 #[cfg(target_os = "linux")]
