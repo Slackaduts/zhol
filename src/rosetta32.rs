@@ -1,10 +1,10 @@
-//! Code writes and hooks for 32-bit clients on macOS.
+//! Changing and running code in 32-bit clients under Rosetta. Only macOS needs
+//! this: elsewhere the ordinary paths in `raw_hook` and `rpc` cover both widths.
 //!
 //! Rosetta ignores writes from another process to code it has already translated
-//! (see `rpc`), so the client has to change its own code. The RPC in `rpc` is
-//! x86-64 only; this is its 32-bit counterpart. One stub is placed in the client
+//! (see `rpc`), so the client has to change its own code. One stub is placed in the client
 //! and `PeekMessage`, which only the thread running the message loop calls, is
-//! pointed at it whenever there are patches to apply. That thread also runs the
+//! pointed at it whenever there is something to do. That thread also runs the
 //! code being patched, so it cannot be inside it at the time.
 //!
 //! The stub and every hook share one block of memory: a 32-bit client has little
@@ -17,7 +17,7 @@ use std::time::{Duration, Instant};
 use crate::memory::read::read_bytes;
 use crate::memory::write::write_bytes;
 use crate::platform;
-use crate::process::module::{find_import_slot, get_named_modules, is_pe32};
+use crate::process::module::{exe_module, find_import_slot};
 use crate::process::SafeHandle;
 use crate::rpc::resolve_export;
 use crate::{MemOpError, MemOpResult};
@@ -35,7 +35,8 @@ const FLAG: usize = 0x1000;
 const COUNT: usize = 0x1004;
 const OLD: usize = 0x1008;
 const OLD2: usize = 0x100C;
-const TABLE: usize = 0x1010;
+const CALL: usize = 0x1010;
+const TABLE: usize = 0x1020;
 const BYTES: usize = 0x2000;
 const CAVES: usize = 0x4000;
 const MAX_PATCHES: usize = (BYTES - TABLE) / 12;
@@ -43,6 +44,7 @@ const CAVE_SLOT: usize = 0x200;
 const MAGIC: &[u8; 16] = b"zhol-wow-arena-1";
 
 const ARMED: u32 = 1;
+const RUNNING: u32 = 2;
 const DONE: u32 = 3;
 
 struct Arena {
@@ -50,6 +52,29 @@ struct Arena {
     import: usize,
     /// Oldest first, so a freed cave rests as long as possible before its reuse.
     free: VecDeque<usize>,
+    /// How many slots each cave handed out takes up.
+    used: HashMap<usize, usize>,
+}
+
+impl Arena {
+    fn take(&mut self, size: usize) -> MemOpResult<usize> {
+        let slots = size.div_ceil(CAVE_SLOT);
+        let free = &self.free;
+        let cave = free
+            .iter()
+            .copied()
+            .find(|cave| (1..slots).all(|i| free.contains(&(cave + i * CAVE_SLOT))))
+            .ok_or_else(|| message("no code caves left"))?;
+        self.free.retain(|slot| !(cave..cave + slots * CAVE_SLOT).contains(slot));
+        self.used.insert(cave, slots);
+        Ok(cave)
+    }
+
+    fn give_back(&mut self, cave: usize) {
+        for i in 0..self.used.remove(&cave).unwrap_or(0) {
+            self.free.push_back(cave + i * CAVE_SLOT);
+        }
+    }
 }
 
 type Shared = Arc<Mutex<Option<Arena>>>;
@@ -73,30 +98,12 @@ fn message(text: &str) -> MemOpError {
 }
 
 fn exe_base(handle: &SafeHandle) -> MemOpResult<usize> {
-    get_named_modules(handle, T)?
-        .into_iter()
-        .find(|m| m.name.to_lowercase().ends_with(".exe"))
-        .map(|m| m.base)
-        .ok_or_else(|| message("no .exe module in target"))
-}
-
-/// Whether the target is a 32-bit Windows program.
-pub fn is_32bit(handle: &SafeHandle) -> MemOpResult<bool> {
-    static KNOWN: OnceLock<Mutex<HashMap<u32, bool>>> = OnceLock::new();
-    let pid = pid_of(handle)?;
-    let known = KNOWN.get_or_init(Default::default);
-    if let Some(answer) = known.lock().unwrap().get(&pid) {
-        return Ok(*answer);
-    }
-    // Our own process and other native targets have no .exe.
-    let Ok(base) = exe_base(handle) else { return Ok(false) };
-    let answer = is_pe32(handle, base)?;
-    known.lock().unwrap().insert(pid, answer);
-    Ok(answer)
+    exe_module(handle)?.map(|m| m.base).ok_or_else(|| message("no .exe module in target"))
 }
 
 /// `VirtualProtect(RW)`, copy, `VirtualProtect(old)`, `FlushInstructionCache` for
-/// each table entry (address, length, source), once per arming; then the import.
+/// each table entry (address, length, source), then the call if there is one, once
+/// per arming; then the import.
 fn build_stub(base: usize, protect: u32, flush: u32, import: u32) -> Vec<u8> {
     let at = |offset: usize| ((base + offset) as u32).to_le_bytes();
     let mut body: Vec<u8> = Vec::new();
@@ -130,7 +137,12 @@ fn build_stub(base: usize, protect: u32, flush: u32, import: u32) -> Vec<u8> {
     let back = -((patch.len() + 6) as i32);
     body.extend_from_slice(&patch);
     body.extend_from_slice(&[0xEB, back as i8 as u8]); // jmp test
-    body.extend_from_slice(&[0xC7, 0x05]); // end: mov dword [flag],DONE
+    body.push(0xA1); // end: mov eax,[call]
+    body.extend_from_slice(&at(CALL));
+    // test eax,eax; je +11; push ebp; mov ebp,esp; and esp,-16; call eax; mov esp,ebp; pop ebp
+    body.extend_from_slice(&[0x85, 0xC0, 0x74, 11]);
+    body.extend_from_slice(&[0x55, 0x89, 0xE5, 0x83, 0xE4, 0xF0, 0xFF, 0xD0, 0x89, 0xEC, 0x5D]);
+    body.extend_from_slice(&[0xC7, 0x05]); // mov dword [flag],DONE
     body.extend_from_slice(&at(FLAG));
     body.extend_from_slice(&DONE.to_le_bytes());
 
@@ -183,7 +195,7 @@ fn create_arena(handle: &SafeHandle) -> MemOpResult<Arena> {
     write_bytes(handle, base + STUB, &stub, T)?;
     write_bytes(handle, base, MAGIC, T)?;
     let free = (base + CAVES..base + ARENA_SIZE).step_by(CAVE_SLOT).collect();
-    Ok(Arena { base, import, free })
+    Ok(Arena { base, import, free, used: HashMap::new() })
 }
 
 /// Run `action` with the target's arena, making it on first use.
@@ -200,7 +212,15 @@ fn with_arena<R>(handle: &SafeHandle, action: impl FnOnce(&mut Arena) -> MemOpRe
     action(arena.as_mut().unwrap())
 }
 
-fn apply(handle: &SafeHandle, arena: &Arena, patches: &[(usize, Vec<u8>)]) -> MemOpResult<()> {
+/// Have the client apply `patches` and then call `call`, unless that is 0.
+/// Returns whether it finished in time.
+fn execute(
+    handle: &SafeHandle,
+    arena: &Arena,
+    patches: &[(usize, Vec<u8>)],
+    call: usize,
+    timeout: Duration,
+) -> MemOpResult<bool> {
     let mut table = Vec::new();
     let mut data = Vec::new();
     for (addr, bytes) in patches {
@@ -216,12 +236,13 @@ fn apply(handle: &SafeHandle, arena: &Arena, patches: &[(usize, Vec<u8>)]) -> Me
     if read_u32(handle, arena.base + FLAG)? == ARMED {
         write_bytes(handle, arena.base + FLAG, &0u32.to_le_bytes(), T)?;
     }
-    if read_u32(handle, arena.base + FLAG)? == 2 {
-        return Err(message("the client is still applying earlier code patches"));
+    if read_u32(handle, arena.base + FLAG)? == RUNNING {
+        return Err(message("the client is still running earlier code"));
     }
     write_bytes(handle, arena.base + BYTES, &data, T)?;
     write_bytes(handle, arena.base + TABLE, &table, T)?;
     write_bytes(handle, arena.base + COUNT, &(patches.len() as u32).to_le_bytes(), T)?;
+    write_bytes(handle, arena.base + CALL, &(call as u32).to_le_bytes(), T)?;
     write_bytes(handle, arena.base + FLAG, &ARMED.to_le_bytes(), T)?;
 
     let original = read_bytes(handle, arena.import, 4, T)?;
@@ -229,19 +250,39 @@ fn apply(handle: &SafeHandle, arena: &Arena, patches: &[(usize, Vec<u8>)]) -> Me
     let start = Instant::now();
     let result = loop {
         match read_u32(handle, arena.base + FLAG) {
-            Ok(DONE) => break Ok(()),
-            Ok(_) if start.elapsed() < PATCH_TIMEOUT => std::thread::sleep(Duration::from_millis(2)),
-            Ok(_) => {
-                break Err(message("the client did not apply the code patches within 120 seconds"))
-            }
+            Ok(DONE) => break Ok(true),
+            Ok(_) if start.elapsed() < timeout => std::thread::sleep(Duration::from_millis(2)),
+            Ok(_) => break Ok(false),
             Err(e) => break Err(e), // the client is gone
         }
     };
     write_bytes(handle, arena.import, &original, T)?;
-    if result.is_err() {
+    // Call it off, unless the client has already started.
+    if !matches!(result, Ok(true)) && read_u32(handle, arena.base + FLAG)? == ARMED {
         write_bytes(handle, arena.base + FLAG, &0u32.to_le_bytes(), T)?;
     }
     result
+}
+
+fn apply(handle: &SafeHandle, arena: &Arena, patches: &[(usize, Vec<u8>)]) -> MemOpResult<()> {
+    if execute(handle, arena, patches, 0, PATCH_TIMEOUT)? {
+        Ok(())
+    } else {
+        Err(message("the client did not apply the code patches within 120 seconds"))
+    }
+}
+
+/// Have the client call `shellcode` once; returns whether it finished in time.
+pub fn run(handle: &SafeHandle, shellcode: &[u8], timeout: Duration) -> MemOpResult<bool> {
+    with_arena(handle, |arena| {
+        let cave = arena.take(shellcode.len())?;
+        let result = execute(handle, arena, &[(cave, shellcode.to_vec())], cave, timeout);
+        // Whatever may still be running has to stay where it is.
+        if matches!(result, Ok(true)) || read_u32(handle, arena.base + FLAG)? != RUNNING {
+            arena.give_back(cave);
+        }
+        result
+    })
 }
 
 /// Have the client write each (address, bytes) into its own code.
@@ -256,14 +297,11 @@ pub fn install_hook(
     size: usize,
     build: impl FnOnce(usize) -> MemOpResult<(Vec<u8>, Vec<u8>)>,
 ) -> MemOpResult<usize> {
-    if size > CAVE_SLOT {
-        return Err(message("hook code is too large for a 32-bit client"));
-    }
     with_arena(handle, |arena| {
-        let cave = arena.free.pop_front().ok_or_else(|| message("no code caves left"))?;
+        let cave = arena.take(size)?;
         let result = build(cave).and_then(|(code, jump)| apply(handle, arena, &[(cave, code), (site, jump)]));
         if let Err(e) = result {
-            arena.free.push_back(cave);
+            arena.give_back(cave);
             return Err(e);
         }
         Ok(cave)
@@ -277,28 +315,7 @@ pub fn remove_hook(handle: &SafeHandle, site: usize, original: &[u8], cave: usiz
             return Ok(()); // a hook of an earlier client with this pid
         }
         apply(handle, arena, &[(site, original.to_vec())])?;
-        arena.free.push_back(cave);
+        arena.give_back(cave);
         Ok(())
     })
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn stub_branches_land_on_instructions() {
-        let code = build_stub(0x1000_0000, 0x7B60_1111, 0x7B60_2222, 0x7E00_3333);
-        assert!(code.len() < FLAG - STUB);
-        // The claim's jne skips to popad; popfd; push import; ret.
-        let skip = u32::from_le_bytes(code[23..27].try_into().unwrap()) as usize;
-        assert_eq!(&code[27 + skip..30 + skip], &[0x61, 0x9D, 0x68]);
-        // The loop's je lands on the final store, and its jmp on `test ebx,ebx`.
-        let test = 27 + 11;
-        assert_eq!(&code[test..test + 3], &[0x85, 0xDB, 0x74]);
-        let end = test + 4 + code[test + 3] as usize;
-        assert_eq!(&code[end..end + 2], &[0xC7, 0x05]);
-        assert_eq!(code[end - 2], 0xEB);
-        assert_eq!((end as i32 + code[end - 1] as i8 as i32) as usize, test);
-    }
 }

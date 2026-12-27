@@ -22,7 +22,8 @@ use windows::Win32::System::Memory::{
     PAGE_PROTECTION_FLAGS,
 };
 use windows::Win32::System::ProcessStatus::{
-    EnumProcessModules, GetModuleFileNameExA, GetModuleInformation, MODULEINFO,
+    EnumProcessModulesEx, GetModuleFileNameExA, GetModuleInformation, LIST_MODULES_32BIT,
+    LIST_MODULES_DEFAULT, MODULEINFO,
 };
 use windows::Win32::System::Threading::{
     GetProcessId, IsWow64Process, OpenProcess, OpenThread, ResumeThread, SuspendThread,
@@ -156,19 +157,22 @@ fn basename(path: &str) -> &str {
 }
 
 pub fn enum_modules(handle: &SafeHandle, timeout: Option<Duration>) -> MemOpResult<Vec<Module>> {
+    // By default a 32-bit target only lists the 64-bit modules that support it.
+    let filter = if is_wow64(handle)? { LIST_MODULES_32BIT } else { LIST_MODULES_DEFAULT };
     let guard = acquire(handle, timeout)?;
     let h = guard.handle;
 
     let mut modules = vec![HMODULE::default(); 1024];
     let mut bytes_needed = 0u32;
     unsafe {
-        EnumProcessModules(
+        EnumProcessModulesEx(
             h,
             modules.as_mut_ptr(),
             (modules.len() * std::mem::size_of::<HMODULE>()) as u32,
             &mut bytes_needed,
+            filter,
         )
-        .map_err(|e| MemOpError::Os(format!("EnumProcessModules: {e}")))?;
+        .map_err(|e| MemOpError::Os(format!("EnumProcessModulesEx: {e}")))?;
         modules.truncate(bytes_needed as usize / std::mem::size_of::<HMODULE>());
     }
 
@@ -389,6 +393,15 @@ pub fn resume(handle: &SafeHandle) -> MemOpResult<()> {
     Ok(())
 }
 
+/// Whether the target is a 32-bit program on 64-bit Windows.
+pub fn is_wow64(handle: &SafeHandle) -> MemOpResult<bool> {
+    let mut wow64 = windows::Win32::Foundation::BOOL(0);
+    let guard = acquire(handle, Some(Duration::from_secs(2)))?;
+    unsafe { IsWow64Process(guard.handle, &mut wow64) }
+        .map_err(|e| MemOpError::Os(format!("IsWow64Process: {e}")))?;
+    Ok(wow64.as_bool())
+}
+
 /// Where each thread of a suspended target will continue executing.
 #[cfg(target_arch = "x86_64")]
 pub fn instruction_pointers(handle: &SafeHandle) -> MemOpResult<Vec<usize>> {
@@ -396,16 +409,11 @@ pub fn instruction_pointers(handle: &SafeHandle) -> MemOpResult<Vec<usize>> {
         GetThreadContext, Wow64GetThreadContext, CONTEXT_CONTROL_AMD64, WOW64_CONTEXT,
         WOW64_CONTEXT_CONTROL,
     };
-    let mut wow64 = windows::Win32::Foundation::BOOL(0);
-    {
-        let guard = acquire(handle, Some(Duration::from_secs(2)))?;
-        unsafe { IsWow64Process(guard.handle, &mut wow64) }
-            .map_err(|e| MemOpError::Os(format!("IsWow64Process: {e}")))?;
-    }
+    let wow64 = is_wow64(handle)?;
     let os = |e: windows::core::Error| MemOpError::Os(format!("thread context: {e}"));
     let mut out = Vec::new();
     for thread in thread_ids(target_pid(handle)?)?.into_iter().filter_map(open_thread) {
-        if wow64.as_bool() {
+        if wow64 {
             let mut context = WOW64_CONTEXT {
                 ContextFlags: WOW64_CONTEXT_CONTROL,
                 ..Default::default()

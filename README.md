@@ -4,6 +4,7 @@ A rust library for ergonomic Windows process memory manipulation.
 
 ## Features
 
+- 32-bit and 64-bit targets
 - IDA-compatible pattern scans
 - Drop in functionality for Cheat Engine AOB injections
 - Async compatible (smol)

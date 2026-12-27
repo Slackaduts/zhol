@@ -43,6 +43,29 @@ fn rd_u64(h: &SafeHandle, a: usize) -> MemOpResult<u64> {
     Ok(u64::from_le_bytes(b[..8].try_into().unwrap()))
 }
 
+/// The target's main program, if it is a Windows one.
+#[cfg(not(windows))]
+pub fn exe_module(handle: &SafeHandle) -> MemOpResult<Option<Module>> {
+    Ok(get_named_modules(handle, Some(Duration::from_secs(5)))?
+        .into_iter()
+        .find(|m| m.name.to_lowercase().ends_with(".exe")))
+}
+
+/// Whether the target is a 32-bit Windows program.
+#[cfg(windows)]
+pub fn is_32bit(handle: &SafeHandle) -> MemOpResult<bool> {
+    platform::is_wow64(handle)
+}
+
+/// Whether the target is a 32-bit Windows program.
+#[cfg(not(windows))]
+pub fn is_32bit(handle: &SafeHandle) -> MemOpResult<bool> {
+    match exe_module(handle)? {
+        Some(exe) => is_pe32(handle, exe.base),
+        None => Ok(false),
+    }
+}
+
 /// Whether the module at `base` is a 32-bit PE image.
 pub fn is_pe32(handle: &SafeHandle, base: usize) -> MemOpResult<bool> {
     let lfanew = rd_u32(handle, base + 0x3C)? as usize;
