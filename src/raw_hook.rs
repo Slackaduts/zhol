@@ -29,6 +29,7 @@ use std::time::Duration;
 use crate::memory::read::read_bytes;
 use crate::memory::write::write_bytes;
 use crate::platform;
+use crate::process::module::is_32bit;
 use crate::process::SafeHandle;
 use crate::{MemOpError, MemOpResult};
 
@@ -36,8 +37,12 @@ const T: Option<Duration> = Some(Duration::from_secs(5));
 /// Length of an `E9 rel32` near jump.
 const JMP_LEN: usize = 5;
 
-fn rel32(from_after: i64, to: i64) -> Result<i32, MemOpError> {
+/// Displacement of a near jump. In a 32-bit target it wraps, so it always reaches.
+pub(crate) fn rel32(from_after: i64, to: i64, is_32bit: bool) -> Result<i32, MemOpError> {
     let d = to - from_after;
+    if is_32bit {
+        return Ok(d as i32);
+    }
     if d < i32::MIN as i64 || d > i32::MAX as i64 {
         return Err(MemOpError::Message(format!(
             "target {to:#x} out of rel32 reach of {from_after:#x} (delta {d})"
@@ -84,11 +89,10 @@ impl RawHook {
             0
         };
         let cave_size = shellcode.len() + tail;
-        // EXECUTABLE: the site jumps into this cave and runs the shellcode there.
-        let cave_addr = platform::alloc_code(&handle, cave_size)?;
+        let is_32bit = is_32bit(&handle)?;
 
         // Build cave contents; reclaim the slot on any failure before the plant.
-        let build = || -> MemOpResult<Vec<u8>> {
+        let build = |cave_addr: usize| -> MemOpResult<Vec<u8>> {
             let mut cave = Vec::with_capacity(cave_size);
             cave.extend_from_slice(shellcode);
             if relocate_original {
@@ -97,14 +101,29 @@ impl RawHook {
                 let rel = rel32(
                     (jmpback_at + JMP_LEN) as i64,
                     (site + replaced_len) as i64,
+                    is_32bit,
                 )?;
                 cave.push(0xE9);
                 cave.extend_from_slice(&rel.to_le_bytes());
             }
             Ok(cave)
         };
-        let site_rel = rel32((site + JMP_LEN) as i64, cave_addr as i64);
-        let cave_bytes = build().and_then(|c| site_rel.map(|r| (c, r)));
+        #[cfg(target_os = "macos")]
+        if is_32bit {
+            // The site has already been translated: the client must write both.
+            let cave_addr = crate::rosetta32::install_hook(&handle, site, cave_size, |cave_addr| {
+                let mut patch = vec![0xE9];
+                patch.extend_from_slice(&rel32((site + JMP_LEN) as i64, cave_addr as i64, is_32bit)?.to_le_bytes());
+                patch.resize(replaced_len, 0x90);
+                Ok((build(cave_addr)?, patch))
+            })?;
+            return Ok(RawHook { handle, site, original, cave_addr, active: AtomicBool::new(true) });
+        }
+
+        // EXECUTABLE: the site jumps into this cave and runs the shellcode there.
+        let cave_addr = platform::alloc_code(&handle, cave_size)?;
+        let site_rel = rel32((site + JMP_LEN) as i64, cave_addr as i64, is_32bit);
+        let cave_bytes = build(cave_addr).and_then(|c| site_rel.map(|r| (c, r)));
         let (cave_bytes, site_rel) = match cave_bytes {
             Ok(v) => v,
             Err(e) => {
@@ -141,6 +160,10 @@ impl RawHook {
     /// call (e.g. explicit then drop) is a no-op.
     pub fn unhook(&self) -> MemOpResult<()> {
         if self.active.swap(false, Ordering::SeqCst) {
+            #[cfg(target_os = "macos")]
+            if is_32bit(&self.handle)? {
+                return crate::rosetta32::remove_hook(&self.handle, self.site, &self.original, self.cave_addr);
+            }
             write_bytes(&self.handle, self.site, &self.original, T)?;
             let _ = platform::reclaim_cave(&self.handle, self.cave_addr);
         }

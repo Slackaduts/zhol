@@ -38,25 +38,16 @@ use std::time::{Duration, Instant};
 use crate::memory::read::read_bytes;
 use crate::memory::write::write_bytes;
 use crate::platform;
+use crate::process::module::is_32bit;
 use crate::process::SafeHandle;
+#[cfg(not(target_os = "macos"))]
+use crate::raw_hook::rel32;
 use crate::{MemOpError, MemOpResult};
 
 const T: Option<Duration> = Some(Duration::from_secs(5));
 #[cfg(not(target_os = "macos"))]
 /// Length of an `E9 rel32` near jump.
 const JMP_LEN: usize = 5;
-
-#[cfg(not(target_os = "macos"))]
-fn rel32(from_after: i64, to: i64) -> Result<i32, MemOpError> {
-    let d = to - from_after;
-    if d < i32::MIN as i64 || d > i32::MAX as i64 {
-        return Err(MemOpError::Message(format!(
-            "trampoline {to:#x} out of rel32 reach of site {from_after:#x} (delta {d}); \
-             register a code cave within +/-2GiB of the hijack site"
-        )));
-    }
-    Ok(d as i32)
-}
 
 /// Build the one-shot, self-restoring trampoline. Byte-identical to wizwalker's
 /// proven `_build_rpc_trampoline(done, shell, orig, ret)`.
@@ -99,6 +90,29 @@ fn build_trampoline(done_addr: usize, shell_addr: usize, orig: &[u8], ret_addr: 
     out.extend_from_slice(orig);
     out.extend_from_slice(&[0xFF, 0x25, 0x00, 0x00, 0x00, 0x00]); // jmp qword[rip+0]
     out.extend_from_slice(&ret); // dq ret_addr
+    out
+}
+
+/// The 32-bit counterpart of [`build_trampoline`]; `shell` is called without arguments.
+#[cfg(not(target_os = "macos"))]
+fn build_trampoline32(done_addr: usize, shell_addr: usize, orig: &[u8], ret_addr: usize) -> Vec<u8> {
+    let done = (done_addr as u32).to_le_bytes();
+    let mut guarded = vec![0x55, 0x89, 0xE5, 0x83, 0xE4, 0xF0, 0xB8]; // push ebp; mov ebp,esp; and esp,-16; mov eax,shell
+    guarded.extend_from_slice(&(shell_addr as u32).to_le_bytes());
+    guarded.extend_from_slice(&[0xFF, 0xD0, 0x89, 0xEC, 0x5D]); // call eax; mov esp,ebp; pop ebp
+    guarded.extend_from_slice(&[0xC6, 0x05]); // mov byte[done],1
+    guarded.extend_from_slice(&done);
+    guarded.push(0x01);
+
+    let mut out = vec![0x9C, 0x60, 0x80, 0x3D]; // pushfd; pushad; cmp byte[done],0
+    out.extend_from_slice(&done);
+    out.extend_from_slice(&[0x00, 0x75, guarded.len() as u8]); // jnz past the guarded block
+    out.extend_from_slice(&guarded);
+    out.extend_from_slice(&[0x61, 0x9D]); // popad; popfd
+    out.extend_from_slice(orig);
+    out.push(0x68); // push ret_addr; ret
+    out.extend_from_slice(&(ret_addr as u32).to_le_bytes());
+    out.push(0xC3);
     out
 }
 
@@ -197,6 +211,7 @@ pub fn rpc_via_hijack(
         return Err(MemOpError::Message(format!("empty shellcode")));
     }
 
+    let is_32bit = is_32bit(handle)?;
     let orig = read_bytes(handle, site, orig_len, T)?;
     let mut cu = Cleanup {
         handle,
@@ -225,13 +240,14 @@ pub fn rpc_via_hijack(
 
     // Trampoline slot — EXECUTABLE (the site jumps into it): code cave.
     let ret_addr = site + orig_len;
-    let tramp = build_trampoline(done, shell_addr, &orig, ret_addr);
+    let build = if is_32bit { build_trampoline32 } else { build_trampoline };
+    let tramp = build(done, shell_addr, &orig, ret_addr);
     let tramp_addr = platform::alloc_code(handle, tramp.len())?;
     cu.slots.push((tramp_addr, tramp.len()));
     write_bytes(handle, tramp_addr, &tramp, T)?;
 
     // Plant the jump into the trampoline (point of no return → arm restore).
-    let site_rel = rel32((site + JMP_LEN) as i64, tramp_addr as i64)?;
+    let site_rel = rel32((site + JMP_LEN) as i64, tramp_addr as i64, is_32bit)?;
     let mut patch = Vec::with_capacity(orig_len);
     patch.push(0xE9);
     patch.extend_from_slice(&site_rel.to_le_bytes());
@@ -389,6 +405,9 @@ pub fn rpc_via_hijack(
     if shellcode.is_empty() {
         return Err(MemOpError::Message("empty shellcode".into()));
     }
+    if is_32bit(handle)? {
+        return crate::rosetta32::run(handle, shellcode, timeout);
+    }
 
     let pid = {
         let process = handle.acquire_with_timeout(T).ok_or(MemOpError::Timeout(T))?;
@@ -483,15 +502,16 @@ fn read_cstr(handle: &SafeHandle, addr: usize) -> MemOpResult<Vec<u8>> {
 /// Resolve an export by name from a PE module's export directory in the target.
 /// Export names are sorted, so binary-search them (~log2(n) reads).
 #[cfg(target_os = "macos")]
-fn resolve_export(handle: &SafeHandle, base: usize, name: &str) -> MemOpResult<Option<u64>> {
+pub(crate) fn resolve_export(handle: &SafeHandle, base: usize, name: &str) -> MemOpResult<Option<u64>> {
     let u32_at = |off: usize| -> MemOpResult<u32> {
         let b = read_bytes(handle, off, 4, T)?;
         Ok(u32::from_le_bytes(b[..4].try_into().unwrap()))
     };
     let e_lfanew = u32_at(base + 0x3C)? as usize;
     let pe = base + e_lfanew;
-    // PE32+ optional header starts at pe+24; DataDirectory[0] (export) is at +0x70.
-    let exp_rva = u32_at(pe + 24 + 0x70)? as usize;
+    // Optional header starts at pe+24; DataDirectory[0] (export) is at +0x70 (PE32: +0x60).
+    let directory = if crate::process::module::is_pe32(handle, base)? { 0x60 } else { 0x70 };
+    let exp_rva = u32_at(pe + 24 + directory)? as usize;
     if exp_rva == 0 {
         return Ok(None);
     }
@@ -623,6 +643,9 @@ pub fn write_code(handle: &SafeHandle, addr: usize, bytes: &[u8]) -> MemOpResult
             "write_code: patch must be ≤127 bytes (one W^X shellcode call)".into(),
         ));
     }
+    if is_32bit(handle)? {
+        return crate::rosetta32::write_code_batch(handle, &[(addr, bytes.to_vec())]);
+    }
     let (vp, fic) = wx_funcs(handle)?;
     let shell = build_wx_shellcode(addr as u64, bytes, vp, fic);
     let ran = rpc_via_hijack(handle, 0, &shell, 0, 0, Duration::from_secs(120))?;
@@ -651,6 +674,9 @@ pub fn write_code_batch(handle: &SafeHandle, patches: &[(usize, Vec<u8>)]) -> Me
         return Err(MemOpError::Message(
             "write_code_batch: each patch must be ≤127 bytes".into(),
         ));
+    }
+    if is_32bit(handle)? {
+        return crate::rosetta32::write_code_batch(handle, &patches);
     }
     let (vp, fic) = wx_funcs(handle)?;
     let shell = build_wx_batch_shellcode(&patches, vp, fic);

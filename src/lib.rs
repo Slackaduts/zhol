@@ -5,6 +5,8 @@ pub mod hooks;
 pub mod memory;
 pub mod platform;
 pub mod raw_hook;
+#[cfg(target_os = "macos")]
+pub mod rosetta32;
 pub mod rpc;
 #[cfg(target_os = "linux")]
 pub mod x11;
